@@ -269,9 +269,17 @@ export async function initDatabase(): Promise<Database> {
       lng REAL,
       distance_km REAL,
       status TEXT NOT NULL DEFAULT 'sent',
+      error_message TEXT,
       created_at TEXT NOT NULL
     );
   `);
+
+  // Safe migration for existing SQLite files created before error_message existed
+  const msgCols = execAll('PRAGMA table_info(messages)');
+  const hasErrorMsgCol = msgCols.some((c) => String(c.name) === 'error_message');
+  if (!hasErrorMsgCol) {
+    dbInstance.run('ALTER TABLE messages ADD COLUMN error_message TEXT');
+  }
 
   // Seed default settings keys if missing
   for (const [key, value] of Object.entries(DEFAULT_SETTINGS)) {
@@ -1040,12 +1048,8 @@ export function listChats(): ChatThread[] {
   });
 }
 
-export function listMessages(phone: string): ChatMessage[] {
-  const clean = normalizeWaPhone(phone);
-  return execAll(
-    'SELECT * FROM messages WHERE phone = ? ORDER BY created_at ASC',
-    [clean]
-  ).map((r) => ({
+function mapMessageRow(r: Record<string, unknown>): ChatMessage {
+  return {
     id: String(r.id),
     phone: String(r.phone),
     direction: String(r.direction) as 'in' | 'out',
@@ -1057,9 +1061,38 @@ export function listMessages(phone: string): ChatMessage[] {
     lng: r.lng === null || r.lng === undefined ? null : Number(r.lng),
     distanceKm:
       r.distance_km === null || r.distance_km === undefined ? null : Number(r.distance_km),
-    status: String(r.status || 'sent') as 'received' | 'sent' | 'queued',
+    status: String(r.status || 'sent') as 'received' | 'sent' | 'queued' | 'failed',
+    errorMessage: r.error_message ? String(r.error_message) : null,
     createdAt: String(r.created_at),
-  }));
+  };
+}
+
+export function listMessages(phone: string): ChatMessage[] {
+  const clean = normalizeWaPhone(phone);
+  return execAll(
+    'SELECT * FROM messages WHERE phone = ? ORDER BY created_at ASC',
+    [clean]
+  ).map(mapMessageRow);
+}
+
+export function getMessageById(id: string): ChatMessage | null {
+  const row = execOne('SELECT * FROM messages WHERE id = ?', [id]);
+  return row ? mapMessageRow(row) : null;
+}
+
+export function updateMessageStatus(
+  id: string,
+  status: 'received' | 'sent' | 'queued' | 'failed',
+  errorMessage: string | null = null
+): ChatMessage | null {
+  const existing = execOne('SELECT id FROM messages WHERE id = ?', [id]);
+  if (!existing) return null;
+  execRun('UPDATE messages SET status = ?, error_message = ? WHERE id = ?', [
+    status,
+    errorMessage,
+    id,
+  ]);
+  return getMessageById(id);
 }
 
 export function markChatRead(phone: string): void {
@@ -1077,7 +1110,8 @@ export function recordMessage(input: {
   mediaCaption?: string | null;
   lat?: number | null;
   lng?: number | null;
-  status?: 'received' | 'sent' | 'queued';
+  status?: 'received' | 'sent' | 'queued' | 'failed';
+  errorMessage?: string | null;
 }): ChatMessage {
   const clean = normalizeWaPhone(input.phone);
   const now = new Date().toISOString();
@@ -1100,6 +1134,7 @@ export function recordMessage(input: {
     lng: input.lng ?? null,
     distanceKm,
     status: input.status || (input.direction === 'in' ? 'received' : 'sent'),
+    errorMessage: input.errorMessage ?? null,
     createdAt: now,
   };
 
@@ -1153,8 +1188,8 @@ export function recordMessage(input: {
   });
 
   execRun(
-    `INSERT INTO messages (id, phone, direction, msg_type, body, media_data_url, media_caption, lat, lng, distance_km, status, created_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    `INSERT INTO messages (id, phone, direction, msg_type, body, media_data_url, media_caption, lat, lng, distance_km, status, error_message, created_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     [
       msg.id,
       msg.phone,
@@ -1167,6 +1202,7 @@ export function recordMessage(input: {
       msg.lng,
       msg.distanceKm,
       msg.status,
+      msg.errorMessage,
       msg.createdAt,
     ]
   );

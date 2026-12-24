@@ -110,7 +110,8 @@ export interface ChatMessage {
   lat: number | null;
   lng: number | null;
   distanceKm: number | null;
-  status: 'received' | 'sent' | 'queued';
+  status: 'received' | 'sent' | 'queued' | 'failed';
+  errorMessage: string | null;
   createdAt: string;
 }
 

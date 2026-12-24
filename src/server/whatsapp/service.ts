@@ -1,6 +1,6 @@
 import type { ChatMessage, WhatsAppState } from '../../types.ts';
 import { normalizeWaPhone } from '../../utils/parseWhatsAppOrder.ts';
-import { recordMessage } from '../db.ts';
+import { getMessageById, recordMessage, updateMessageStatus } from '../db.ts';
 import { BaileysAdapter } from './baileysAdapter.ts';
 import type { InboundWhatsAppPayload, SendImagePayload, SendTextPayload } from './types.ts';
 
@@ -36,6 +36,10 @@ class WhatsAppService {
     return this.adapter.connect();
   }
 
+  async resetAndReconnect(): Promise<WhatsAppState> {
+    return this.adapter.resetAndReconnect();
+  }
+
   async disconnect(logout = false): Promise<WhatsAppState> {
     return this.adapter.disconnect(logout);
   }
@@ -59,25 +63,42 @@ class WhatsAppService {
 
   async sendText(payload: SendTextPayload): Promise<ChatMessage> {
     const cleanPhone = normalizeWaPhone(payload.phone);
-    const deliveryStatus = await this.adapter.sendText(cleanPhone, payload.text);
+    let deliveryStatus: 'sent' | 'queued' | 'failed' = 'queued';
+    let errorMessage: string | null = null;
+    try {
+      deliveryStatus = await this.adapter.sendText(cleanPhone, payload.text);
+    } catch (err) {
+      deliveryStatus = 'failed';
+      errorMessage = err instanceof Error ? err.message : 'Gagal mengirim pesan WhatsApp.';
+    }
     const saved = recordMessage({
       phone: cleanPhone,
       direction: 'out',
       msgType: 'text',
       body: payload.text,
       status: deliveryStatus,
+      errorMessage,
     });
-    this.broadcast('chat', 'message_sent', { phone: cleanPhone });
+    this.broadcast('chat', deliveryStatus === 'failed' ? 'message_failed' : 'message_sent', {
+      phone: cleanPhone,
+    });
     return saved;
   }
 
   async sendImage(payload: SendImagePayload): Promise<ChatMessage> {
     const cleanPhone = normalizeWaPhone(payload.phone);
-    const deliveryStatus = await this.adapter.sendImage(
-      cleanPhone,
-      payload.dataUrl,
-      payload.caption
-    );
+    let deliveryStatus: 'sent' | 'queued' | 'failed' = 'queued';
+    let errorMessage: string | null = null;
+    try {
+      deliveryStatus = await this.adapter.sendImage(
+        cleanPhone,
+        payload.dataUrl,
+        payload.caption
+      );
+    } catch (err) {
+      deliveryStatus = 'failed';
+      errorMessage = err instanceof Error ? err.message : 'Gagal mengirim gambar WhatsApp.';
+    }
     const saved = recordMessage({
       phone: cleanPhone,
       direction: 'out',
@@ -86,9 +107,47 @@ class WhatsAppService {
       mediaDataUrl: payload.dataUrl,
       mediaCaption: payload.caption,
       status: deliveryStatus,
+      errorMessage,
     });
-    this.broadcast('chat', 'message_sent', { phone: cleanPhone });
+    this.broadcast('chat', deliveryStatus === 'failed' ? 'message_failed' : 'message_sent', {
+      phone: cleanPhone,
+    });
     return saved;
+  }
+
+  async retryMessage(messageId: string): Promise<ChatMessage> {
+    const existing = getMessageById(messageId);
+    if (!existing) {
+      throw new Error('Pesan tidak ditemukan.');
+    }
+    if (existing.direction !== 'out') {
+      throw new Error('Hanya pesan keluar yang bisa dikirim ulang.');
+    }
+
+    let deliveryStatus: 'sent' | 'queued' | 'failed' = 'queued';
+    let errorMessage: string | null = null;
+
+    try {
+      if (existing.msgType === 'image' && existing.mediaDataUrl) {
+        deliveryStatus = await this.adapter.sendImage(
+          existing.phone,
+          existing.mediaDataUrl,
+          existing.mediaCaption || existing.body || ''
+        );
+      } else {
+        deliveryStatus = await this.adapter.sendText(existing.phone, existing.body);
+      }
+    } catch (err) {
+      deliveryStatus = 'failed';
+      errorMessage = err instanceof Error ? err.message : 'Gagal mengirim ulang pesan.';
+    }
+
+    const updated = updateMessageStatus(existing.id, deliveryStatus, errorMessage);
+    if (!updated) {
+      throw new Error('Gagal memperbarui status pesan.');
+    }
+    this.broadcast('chat', 'message_updated', { phone: updated.phone });
+    return updated;
   }
 }
 

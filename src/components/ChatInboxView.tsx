@@ -1,12 +1,16 @@
 import { useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
 import {
+  AlertCircle,
   ArrowLeft,
+  Clock,
   ExternalLink,
+  Image as ImageIcon,
   MapPin,
   Menu as MenuIcon,
   MessageSquarePlus,
   PackageSearch,
   Plus,
+  RotateCcw,
   Send,
   ShoppingBag,
   X,
@@ -58,6 +62,8 @@ export function ChatInboxView({
   const [loadingMsg, setLoadingMsg] = useState(false);
   const [replyText, setReplyText] = useState('');
   const [sending, setSending] = useState(false);
+  const [retryingId, setRetryingId] = useState<string | null>(null);
+  const [previewImageUrl, setPreviewImageUrl] = useState<string | null>(null);
   const [chatSearch, setChatSearch] = useState('');
   const [stockSearch, setStockSearch] = useState('');
   const [stockPanelOpen, setStockPanelOpen] = useState(false);
@@ -68,10 +74,12 @@ export function ChatInboxView({
   // Simulator fields (for local testing before linking Baileys QR)
   const [simName, setSimName] = useState('Rina Kartika');
   const [simPhone, setSimPhone] = useState('081234567890');
-  const [simType, setSimType] = useState<'text' | 'location'>('text');
+  const [simType, setSimType] = useState<'text' | 'location' | 'image'>('text');
   const [simBody, setSimBody] = useState('Kak mau pesan 2 Kopi Susu Gula Aren sama 1 Matcha Latte dong');
   const [simLat, setSimLat] = useState(String((settings.storeLat ?? -6.2088) + 0.012));
   const [simLng, setSimLng] = useState(String((settings.storeLng ?? 106.8456) + 0.011));
+  const [simImageDataUrl, setSimImageDataUrl] = useState<string | null>(null);
+  const [simImageCaption, setSimImageCaption] = useState('Ini foto bukti / pesanan saya kak');
 
   const endRef = useRef<HTMLDivElement | null>(null);
 
@@ -110,6 +118,23 @@ export function ChatInboxView({
       setMessages([]);
     }
   }, [selectedPhone]);
+
+  // Refresh open thread when SSE updates chat list (e.g. inbound WA text/location/image)
+  const activeLastMessageAt = activeChat?.lastMessageAt || '';
+  useEffect(() => {
+    if (!selectedPhone || !activeLastMessageAt) return;
+    let cancelled = false;
+    apiRequest<{ ok: boolean; messages: ChatMessage[] }>(
+      `/api/chats/${encodeURIComponent(selectedPhone)}/messages`
+    )
+      .then((res) => {
+        if (!cancelled) setMessages(res.messages);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [selectedPhone, activeLastMessageAt]);
 
   useEffect(() => {
     endRef.current?.scrollIntoView({ behavior: 'smooth' });
@@ -156,7 +181,7 @@ export function ChatInboxView({
     if (!selectedPhone || !text.trim()) return;
     setSending(true);
     try {
-      const res = await apiRequest<{ ok: boolean; message: ChatMessage }>(
+      const res = await apiRequest<{ ok: boolean; message: ChatMessage; error?: string }>(
         `/api/chats/${encodeURIComponent(selectedPhone)}/send-text`,
         {
           method: 'POST',
@@ -165,10 +190,38 @@ export function ChatInboxView({
       );
       setMessages((prev) => [...prev, res.message]);
       onRefreshChats();
+      if (res.message.status === 'failed') {
+        setToast(res.error || 'Pesan gagal terkirim. Gunakan tombol Kirim ulang.');
+      } else if (res.message.status === 'queued') {
+        setToast('WA belum terhubung. Pesan disimpan lokal dan bisa dikirim ulang.');
+      }
     } catch (err) {
       setToast(err instanceof Error ? err.message : 'Gagal mengirim pesan.');
     } finally {
       setSending(false);
+    }
+  }
+
+  async function handleRetryMessage(messageId: string) {
+    setRetryingId(messageId);
+    try {
+      const res = await apiRequest<{ ok: boolean; message: ChatMessage; error?: string }>(
+        `/api/chats/messages/${encodeURIComponent(messageId)}/retry`,
+        { method: 'POST' }
+      );
+      setMessages((prev) => prev.map((m) => (m.id === messageId ? res.message : m)));
+      onRefreshChats();
+      if (res.message.status === 'sent') {
+        setToast('Pesan berhasil dikirim ulang.');
+      } else if (res.message.status === 'queued') {
+        setToast('WA belum terhubung. Tautkan QR terlebih dahulu lalu kirim ulang.');
+      } else {
+        setToast(res.error || 'Masih gagal mengirim pesan.');
+      }
+    } catch (err) {
+      setToast(err instanceof Error ? err.message : 'Gagal mengirim ulang pesan.');
+    } finally {
+      setRetryingId(null);
     }
   }
 
@@ -238,8 +291,34 @@ export function ChatInboxView({
     });
   }
 
+  function handleSimImageSelect(file: File | null) {
+    if (!file) {
+      setSimImageDataUrl(null);
+      return;
+    }
+    if (!file.type.startsWith('image/')) {
+      setToast('Pilih file gambar (JPG, PNG, WebP).');
+      return;
+    }
+    if (file.size > 3 * 1024 * 1024) {
+      setToast('Ukuran gambar uji maksimal 3 MB.');
+      return;
+    }
+    const reader = new FileReader();
+    reader.onload = () => {
+      if (typeof reader.result === 'string') {
+        setSimImageDataUrl(reader.result);
+      }
+    };
+    reader.readAsDataURL(file);
+  }
+
   async function handleSimulateSubmit(e: FormEvent) {
     e.preventDefault();
+    if (simType === 'image' && !simImageDataUrl) {
+      setToast('Pilih file gambar terlebih dahulu.');
+      return;
+    }
     try {
       const res = await apiRequest<{ ok: boolean; message: ChatMessage }>(
         '/api/chats/simulate-inbound',
@@ -249,7 +328,14 @@ export function ChatInboxView({
             phone: simPhone,
             displayName: simName,
             msgType: simType,
-            body: simType === 'location' ? 'Share lokasi pelanggan' : simBody,
+            body:
+              simType === 'location'
+                ? 'Share lokasi pelanggan'
+                : simType === 'image'
+                ? simImageCaption
+                : simBody,
+            mediaDataUrl: simType === 'image' ? simImageDataUrl : null,
+            mediaCaption: simType === 'image' ? simImageCaption : null,
             lat: simType === 'location' ? Number(simLat) : null,
             lng: simType === 'location' ? Number(simLng) : null,
           }),
@@ -430,24 +516,44 @@ export function ChatInboxView({
               ) : (
                 messages.map((msg) => {
                   const isOut = msg.direction === 'out';
+                  const isFailed = isOut && msg.status === 'failed';
+                  const isQueued = isOut && msg.status === 'queued';
+                  const bubbleClass = isFailed
+                    ? 'bg-[#FEF2F2] text-[#991B1B] border border-[#FCA5A5]'
+                    : isQueued
+                    ? 'bg-[#0F766E]/90 text-white border border-[#F59E0B]/70'
+                    : isOut
+                    ? 'bg-[#0F766E] text-white'
+                    : 'bg-white text-[#141A21] border border-[#E2E6EC]';
+
                   return (
                     <div
                       key={msg.id}
                       className={`flex ${isOut ? 'justify-end' : 'justify-start'}`}
                     >
                       <div
-                        className={`max-w-[85%] sm:max-w-[70%] rounded-xl px-3.5 py-2.5 text-sm shadow-[0_1px_2px_rgba(0,0,0,0.04)] ${
-                          isOut
-                            ? 'bg-[#0F766E] text-white'
-                            : 'bg-white text-[#141A21] border border-[#E2E6EC]'
-                        }`}
+                        className={`max-w-[85%] sm:max-w-[70%] rounded-xl px-3.5 py-2.5 text-sm shadow-[0_1px_2px_rgba(0,0,0,0.04)] ${bubbleClass}`}
                       >
                         {msg.msgType === 'image' && msg.mediaDataUrl && (
-                          <img
-                            src={msg.mediaDataUrl}
-                            alt={msg.mediaCaption || 'Nota PNG'}
-                            className="w-full max-w-[260px] rounded-lg mb-2 bg-white border border-black/10"
-                          />
+                          <button
+                            type="button"
+                            onClick={() => setPreviewImageUrl(msg.mediaDataUrl)}
+                            className="block mb-2 rounded-lg overflow-hidden border border-black/10 bg-white cursor-zoom-in"
+                            title="Klik untuk perbesar gambar"
+                          >
+                            <img
+                              src={msg.mediaDataUrl}
+                              alt={msg.mediaCaption || 'Gambar WhatsApp'}
+                              referrerPolicy="no-referrer"
+                              className="w-full max-w-[260px] max-h-[300px] object-contain"
+                            />
+                          </button>
+                        )}
+                        {msg.msgType === 'image' && !msg.mediaDataUrl && (
+                          <div className="mb-2 px-2.5 py-2 rounded-lg bg-black/5 flex items-center gap-2 text-xs">
+                            <ImageIcon className="w-4 h-4 shrink-0 opacity-70" />
+                            <span>Gambar tidak tersedia secara lokal</span>
+                          </div>
                         )}
                         {msg.msgType === 'location' && msg.lat !== null && msg.lng !== null && (
                           <div className="space-y-1.5">
@@ -472,18 +578,58 @@ export function ChatInboxView({
                             </a>
                           </div>
                         )}
-                        {msg.msgType !== 'location' && (
+                        {msg.msgType !== 'location' && (msg.body || msg.mediaCaption) && (
                           <p className="whitespace-pre-wrap break-words leading-relaxed">
                             {msg.body || msg.mediaCaption}
                           </p>
                         )}
+
+                        {isFailed && (
+                          <div className="mt-2 pt-2 border-t border-[#FCA5A5] space-y-1.5">
+                            <div className="flex items-start gap-1.5 text-[11px] font-medium text-[#991B1B]">
+                              <AlertCircle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+                              <span>
+                                Gagal dikirim{msg.errorMessage ? `: ${msg.errorMessage}` : ''}
+                              </span>
+                            </div>
+                            <button
+                              type="button"
+                              disabled={retryingId === msg.id}
+                              onClick={() => handleRetryMessage(msg.id)}
+                              className="h-7 px-2.5 rounded-md bg-[#B91C1C] hover:bg-[#991B1B] disabled:opacity-50 text-white text-[11px] font-semibold inline-flex items-center gap-1 cursor-pointer"
+                            >
+                              <RotateCcw className="w-3 h-3" />
+                              <span>
+                                {retryingId === msg.id ? 'Mengirim...' : 'Kirim ulang'}
+                              </span>
+                            </button>
+                          </div>
+                        )}
+
                         <div
-                          className={`text-[10px] font-mono tabular-nums mt-1 text-right ${
-                            isOut ? 'text-white/75' : 'text-[#6B7280]'
+                          className={`text-[10px] font-mono tabular-nums mt-1.5 flex items-center justify-end gap-2 ${
+                            isFailed
+                              ? 'text-[#991B1B]/80'
+                              : isOut
+                              ? 'text-white/80'
+                              : 'text-[#6B7280]'
                           }`}
                         >
-                          {formatTimeShort(msg.createdAt)}
-                          {isOut && msg.status === 'queued' ? ' · tersimpan lokal' : ''}
+                          {isQueued && (
+                            <span className="inline-flex items-center gap-1">
+                              <Clock className="w-3 h-3" />
+                              <span>belum terkirim</span>
+                              <button
+                                type="button"
+                                disabled={retryingId === msg.id}
+                                onClick={() => handleRetryMessage(msg.id)}
+                                className="ml-1 underline font-sans font-semibold hover:text-white cursor-pointer disabled:opacity-50"
+                              >
+                                {retryingId === msg.id ? '...' : 'Kirim ulang'}
+                              </button>
+                            </span>
+                          )}
+                          <span>{formatTimeShort(msg.createdAt)}</span>
                         </div>
                       </div>
                     </div>
@@ -715,7 +861,7 @@ export function ChatInboxView({
                     simType === 'text' ? 'bg-white shadow-sm text-[#141A21]' : 'text-[#5B6472]'
                   }`}
                 >
-                  Pesan Teks
+                  Teks
                 </button>
                 <button
                   type="button"
@@ -724,7 +870,16 @@ export function ChatInboxView({
                     simType === 'location' ? 'bg-white shadow-sm text-[#141A21]' : 'text-[#5B6472]'
                   }`}
                 >
-                  Share Lokasi
+                  Lokasi
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setSimType('image')}
+                  className={`flex-1 h-8 text-xs font-medium rounded-md cursor-pointer ${
+                    simType === 'image' ? 'bg-white shadow-sm text-[#141A21]' : 'text-[#5B6472]'
+                  }`}
+                >
+                  Gambar
                 </button>
               </div>
               {simType === 'text' ? (
@@ -735,7 +890,7 @@ export function ChatInboxView({
                   onChange={(e) => setSimBody(e.target.value)}
                   className="w-full px-3 py-2 rounded-lg border border-[#D1D5DB] text-xs"
                 />
-              ) : (
+              ) : simType === 'location' ? (
                 <div className="grid grid-cols-2 gap-2.5">
                   <input
                     required
@@ -756,6 +911,28 @@ export function ChatInboxView({
                     className="h-10 px-3 rounded-lg border border-[#D1D5DB] text-xs font-mono"
                   />
                 </div>
+              ) : (
+                <div className="space-y-2.5">
+                  <input
+                    type="file"
+                    accept="image/*"
+                    onChange={(e) => handleSimImageSelect(e.target.files?.[0] || null)}
+                    className="w-full text-xs text-[#374151] file:mr-3 file:py-1.5 file:px-3 file:rounded-md file:border-0 file:bg-[#E6F2F0] file:text-[#0F766E] file:font-semibold file:cursor-pointer"
+                  />
+                  {simImageDataUrl && (
+                    <img
+                      src={simImageDataUrl}
+                      alt="Preview gambar uji"
+                      className="w-full max-h-36 object-contain rounded-lg border border-[#E2E6EC] bg-[#F6F7F9]"
+                    />
+                  )}
+                  <input
+                    value={simImageCaption}
+                    onChange={(e) => setSimImageCaption(e.target.value)}
+                    placeholder="Caption gambar (opsional)"
+                    className="w-full h-10 px-3 rounded-lg border border-[#D1D5DB] text-xs"
+                  />
+                </div>
               )}
               <button
                 type="submit"
@@ -765,6 +942,29 @@ export function ChatInboxView({
               </button>
             </form>
           </div>
+        </div>
+      )}
+
+      {previewImageUrl && (
+        <div
+          className="fixed inset-0 z-50 bg-black/80 flex items-center justify-center p-4"
+          onClick={() => setPreviewImageUrl(null)}
+        >
+          <button
+            type="button"
+            onClick={() => setPreviewImageUrl(null)}
+            className="absolute top-4 right-4 w-10 h-10 rounded-full bg-white/15 hover:bg-white/25 text-white flex items-center justify-center cursor-pointer"
+            aria-label="Tutup preview gambar"
+          >
+            <X className="w-5 h-5" />
+          </button>
+          <img
+            src={previewImageUrl}
+            alt="Preview gambar WhatsApp"
+            referrerPolicy="no-referrer"
+            onClick={(e) => e.stopPropagation()}
+            className="max-w-full max-h-[88vh] object-contain rounded-lg shadow-2xl bg-white"
+          />
         </div>
       )}
 

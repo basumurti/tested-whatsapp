@@ -33,7 +33,16 @@ import {
   updateUser,
   upsertCustomer,
 } from './src/server/db.ts';
-import { isGasConfigured, pingGas, pushOrderToGas } from './src/server/gasClient.ts';
+import {
+  callGasPost,
+  diagnoseGas,
+  fetchAllDataFromGas,
+  fetchProductsFromGas,
+  isGasConfigured,
+  pingGas,
+  pushOrderToGas,
+} from './src/server/gasClient.ts';
+import { generateEnhancedGoogleAppsScriptCode } from './src/services/gasCodeGenerator.ts';
 import { whatsappService } from './src/server/whatsapp/service.ts';
 import type { AuthUser, Order, OrderStatus, StoreSettings, SyncEventPayload } from './src/types.ts';
 import { formatRupiah } from './src/utils/parseWhatsAppOrder.ts';
@@ -476,10 +485,54 @@ async function startServer() {
     }
   });
 
-  // Google Sheets Proxy Ping
+  // Google Sheets Proxy (V3.6 — server-only URL & GAS_SHARED_SECRET)
   app.get('/api/sheets/ping', async (_req, res) => {
     const result = await pingGas();
     res.json(result);
+  });
+
+  app.get('/api/sheets/diagnose', async (_req, res) => {
+    const result = await diagnoseGas();
+    res.status(result.success ? 200 : 502).json(result);
+  });
+
+  app.get('/api/sheets/all-data', async (_req, res) => {
+    const result = await fetchAllDataFromGas();
+    res.status(result.success ? 200 : 502).json(result);
+  });
+
+  app.get('/api/sheets/products', async (_req, res) => {
+    const result = await fetchProductsFromGas();
+    res.status(result.success ? 200 : 502).json(result);
+  });
+
+  app.post('/api/sheets/action', async (req, res) => {
+    const schema = z.object({
+      action: z.enum([
+        'saveTransaction',
+        'voidTransaction',
+        'recordBarangMasuk',
+        'recordPengeluaranLain',
+        'deletePengeluaranLain',
+        'addProduct',
+        'updateProduct',
+        'cleanDuplicates',
+        'fillCategories',
+        'testWriteDelete',
+      ]),
+      payload: z.record(z.string(), z.unknown()).default({}),
+    });
+    try {
+      const { action, payload } = schema.parse(req.body);
+      const result = await callGasPost(action, payload);
+      res.status(result.success ? 200 : 502).json(result);
+    } catch (err) {
+      res.status(400).json({ success: false, message: parseError(err) });
+    }
+  });
+
+  app.get('/api/sheets/script', (_req, res) => {
+    res.json({ ok: true, code: generateEnhancedGoogleAppsScriptCode() });
   });
 
   // Products & Computed Stock
@@ -697,8 +750,16 @@ async function startServer() {
     res.json({ ok: true, state: whatsappService.getState() });
   });
 
-  app.post('/api/whatsapp/connect', async (_req, res) => {
-    const state = await whatsappService.connect();
+  app.post('/api/whatsapp/connect', async (req, res) => {
+    const reset = Boolean(req.body?.reset);
+    const state = reset
+      ? await whatsappService.resetAndReconnect()
+      : await whatsappService.connect();
+    res.json({ ok: true, state });
+  });
+
+  app.post('/api/whatsapp/reset-session', async (_req, res) => {
+    const state = await whatsappService.resetAndReconnect();
     res.json({ ok: true, state });
   });
 
@@ -729,7 +790,11 @@ async function startServer() {
       const schema = z.object({ text: z.string().min(1).max(2000) });
       const { text } = schema.parse(req.body);
       const message = await whatsappService.sendText({ phone: String(req.params.phone), text });
-      res.json({ ok: true, message });
+      res.json({
+        ok: message.status !== 'failed',
+        message,
+        error: message.errorMessage || undefined,
+      });
     } catch (err) {
       res.status(400).json({ ok: false, error: parseError(err) });
     }
@@ -738,7 +803,7 @@ async function startServer() {
   app.post('/api/chats/:phone/send-image', async (req, res) => {
     try {
       const schema = z.object({
-        imageDataUrl: z.string().startsWith('data:image/'),
+        imageDataUrl: z.string().startsWith('data:image/').max(7_000_000),
         caption: z.string().max(1000).default(''),
       });
       const { imageDataUrl, caption } = schema.parse(req.body);
@@ -747,20 +812,41 @@ async function startServer() {
         dataUrl: imageDataUrl,
         caption,
       });
-      res.json({ ok: true, message });
+      res.json({
+        ok: message.status !== 'failed',
+        message,
+        error: message.errorMessage || undefined,
+      });
     } catch (err) {
       res.status(400).json({ ok: false, error: parseError(err) });
     }
   });
 
-  // Local test inbound message route for previewing chat/location/suggestion flows without a live phone
+  app.post('/api/chats/messages/:id/retry', async (req, res) => {
+    try {
+      const message = await whatsappService.retryMessage(String(req.params.id));
+      res.json({
+        ok: message.status !== 'failed',
+        message,
+        error: message.errorMessage || undefined,
+      });
+    } catch (err) {
+      const msg = parseError(err);
+      const status = msg.includes('tidak ditemukan') ? 404 : 400;
+      res.status(status).json({ ok: false, error: msg });
+    }
+  });
+
+  // Local test inbound message route for previewing chat/location/image/suggestion flows without a live phone
   app.post('/api/chats/simulate-inbound', (req, res) => {
     try {
       const schema = z.object({
         phone: z.string().min(6).max(24),
         displayName: z.string().min(1).max(80),
-        msgType: z.enum(['text', 'location']).default('text'),
+        msgType: z.enum(['text', 'location', 'image']).default('text'),
         body: z.string().max(1000).default(''),
+        mediaDataUrl: z.string().startsWith('data:image/').max(7_000_000).nullable().optional(),
+        mediaCaption: z.string().max(500).nullable().optional(),
         lat: z.number().min(-90).max(90).nullable().optional(),
         lng: z.number().min(-180).max(180).nullable().optional(),
       });
@@ -770,6 +856,8 @@ async function startServer() {
         displayName: body.displayName,
         msgType: body.msgType,
         body: body.body,
+        mediaDataUrl: body.msgType === 'image' ? body.mediaDataUrl ?? null : null,
+        mediaCaption: body.msgType === 'image' ? body.mediaCaption ?? (body.body || null) : null,
         lat: body.lat ?? null,
         lng: body.lng ?? null,
       });
