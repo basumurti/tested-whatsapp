@@ -1,0 +1,10 @@
+{
+  "name": "ORTUKILL POS & WhatsApp",
+  "short_name": "ORTUKILL",
+  "description": "POS terintegrasi inbox WhatsApp, cek stok, nota PNG, dan layar kurir.",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#F6F7F9",
+  "theme_color": "#0F766E",
+  "lang": "id"
+}
